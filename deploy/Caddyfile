@@ -1,0 +1,12 @@
+# /etc/caddy/Caddyfile
+# Caddy gets a Let's Encrypt cert for the name automatically (needs 80/tcp + 443/tcp open and DNS pointing here)
+# and proxies websocket upgrades without extra config. Voice UDP does NOT go through Caddy.
+vc.example.com {
+	@relay path /v1/control /healthz
+	handle @relay {
+		reverse_proxy 127.0.0.1:8080
+	}
+	handle {
+		respond 404
+	}
+}

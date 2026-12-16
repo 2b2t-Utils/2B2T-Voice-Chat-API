@@ -1,0 +1,13 @@
+# /etc/systemd/system/vcrelay-deploy.path
+# Upload a relay jar to /opt/vcrelay/incoming/vcrelay.jar and it goes live:
+#   scp build/vcrelay.jar root@vc.example.com:/opt/vcrelay/incoming/
+# vcrelay-deploy.service swaps it in atomically and restarts the relay. Works for first installs and upgrades.
+[Unit]
+Description=Watch for an uploaded vcrelay jar
+
+[Path]
+PathChanged=/opt/vcrelay/incoming/vcrelay.jar
+Unit=vcrelay-deploy.service
+
+[Install]
+WantedBy=multi-user.target

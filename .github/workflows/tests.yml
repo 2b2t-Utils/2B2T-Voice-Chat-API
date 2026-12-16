@@ -1,0 +1,31 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      # codec + relay + client core. The SVC differential test needs SVC jars, which are All Rights Reserved
+      # and never stored in this repo, so it runs locally only.
+      - name: Build relay and run tests
+        run: bash build.sh test
+      - name: deploy/cloud-init.yaml matches the files it embeds
+        run: bash deploy/make-cloud-init.sh --check
+      - name: Upload relay jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcrelay-jar
+          path: build/vcrelay.jar
+          if-no-files-found: error

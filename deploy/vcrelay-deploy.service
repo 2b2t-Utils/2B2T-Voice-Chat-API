@@ -1,0 +1,15 @@
+# /etc/systemd/system/vcrelay-deploy.service (started by vcrelay-deploy.path)
+# Copies an uploaded jar aside, checks it is a complete relay jar (an interrupted upload never goes live), moves it
+# into place with an atomic rename (the running relay keeps its old file until restarted), then restarts the relay.
+[Unit]
+Description=Install an uploaded vcrelay jar and restart the relay
+ConditionFileNotEmpty=/opt/vcrelay/incoming/vcrelay.jar
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/install -m 0644 -o root -g root /opt/vcrelay/incoming/vcrelay.jar /opt/vcrelay/vcrelay.jar.new
+ExecStart=/usr/bin/unzip -tqq /opt/vcrelay/vcrelay.jar.new
+ExecStart=/bin/sh -c 'unzip -l /opt/vcrelay/vcrelay.jar.new | grep -q " vcrelay/relay/Main.class$"'
+ExecStart=/usr/bin/mv -f /opt/vcrelay/vcrelay.jar.new /opt/vcrelay/vcrelay.jar
+ExecStart=/usr/bin/rm -f /opt/vcrelay/incoming/vcrelay.jar
+ExecStart=/usr/bin/systemctl restart vcrelay.service

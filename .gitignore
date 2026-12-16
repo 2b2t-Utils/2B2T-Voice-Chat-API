@@ -1,0 +1,26 @@
+# build output
+/build/
+*.class
+
+# local configs (start from deploy/relay.properties.example)
+/relay.properties
+*.local.properties
+
+# Simple Voice Chat is All Rights Reserved: its jars never go in this repo
+voicechat-*.jar
+
+# IDE / OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# stray log4j output if a build check ever initializes game logging
+/logs/
+
+# personal deploy files (e.g. a cloud-init with your own extras)
+*.local.yaml
+
+# the relay a client build falls back to (one line, e.g. wss://vc.example.com/v1/control): yours stays out of the repo
+vcrelay-default-relay.txt

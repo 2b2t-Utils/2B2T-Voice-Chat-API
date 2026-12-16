@@ -1,0 +1,84 @@
+# vcrelay configuration. Copy to /etc/vcrelay/relay.properties and edit.
+# Every key is optional except voice.public_host.
+
+# --------------------------------------------------------------- control plane (websocket)
+# Keep this on loopback and put Caddy/nginx in front for TLS (wss://).
+control.bind=127.0.0.1
+control.port=8080
+control.path=/v1/control
+# true = take the client IP from the LAST X-Forwarded-For entry (what your own proxy appended).
+# Set to false if clients connect to the relay directly, or anyone can spoof their IP for the per-IP limit.
+control.trust_proxy=true
+control.max_frame_bytes=65536
+
+# --------------------------------------------------------------- voice plane (udp, SVC wire protocol)
+voice.bind=0.0.0.0
+voice.port=24454
+# REQUIRED. What clients are told to send UDP to ("voiceHost" in voicechat:secret).
+# "host" alone means host + voice.port; use "host:port" if a NAT/port mapping changes the port.
+voice.public_host=vc.example.com
+# Same defaults as a stock SVC server.
+voice.distance=48
+voice.whisper_distance=24
+voice.keep_alive_ms=1000
+voice.mtu=1275
+# VOIP, AUDIO or RESTRICTED_LOWDELAY
+voice.codec=VOIP
+voice.allow_recording=false
+
+# --------------------------------------------------------------- groups
+# Off = proximity chat only: you hear players near you and nobody else. On = SVC's groups also work, letting a
+# named group talk to each other anywhere on the server, like a call.
+groups.enabled=false
+groups.max_per_server=256
+
+# --------------------------------------------------------------- auth
+# mojang = clients prove account ownership with a real joinServer/hasJoined round trip (like any MC server).
+# insecure_offline = anyone can claim any name. Local testing only.
+auth.mode=mojang
+# How long a resume token (skip the Mojang round trip on reconnect) stays valid. 0 = no tokens.
+auth.session_ttl_seconds=600
+auth.mojang_url=https://sessionserver.mojang.com/session/minecraft/hasJoined
+# The host players put in relay_url. Logins are bound to it, so a hostile relay can't replay them anywhere
+# else. Blank = the host of voice.public_host (right when one name serves both).
+auth.relay_host=
+# Connections that haven't authenticated within this many seconds are closed.
+auth.handshake_timeout_seconds=20
+
+# --------------------------------------------------------------- scopes
+# Comma-separated MC server hosts this relay serves (case and :port ignored). Empty = any server.
+# Players are only ever routed to players who reported the SAME server.
+servers.allowed=2b2t.org
+# alias=canonical pairs: different addresses for the same server share one scope (applied before servers.allowed).
+servers.aliases=connect.2b2t.org=2b2t.org
+
+# --------------------------------------------------------------- 2b2t presence check
+# Voice only flows between players who are on 2b2t's main server right now (not in the queue), per 2b2t.vc's public
+# live tab list. Checked here on the relay against each player's Mojang-verified UUID, so a modified client can't
+# fake it. Only downloads the public list (GET /tablist every poll, plus the live /feed/connections join/leave
+# stream); never sends a player name or UUID anywhere, keeps only UUIDs in memory, stores nothing.
+presence.enabled=true
+presence.url=https://api.2b2t.vc
+presence.poll_seconds=60
+# If the data is older than this (2b2t.vc down or changed), stop enforcing so voice keeps working (fail open).
+presence.stale_after_seconds=300
+
+# --------------------------------------------------------------- proximity
+# A visibility report older than this means "I see nobody" (proximity audio stops until the next report).
+visibility.max_age_ms=2000
+visibility.max_entries=256
+
+# --------------------------------------------------------------- abuse limits
+limits.sessions_per_ip=4
+# Whole relay: control connections, and Mojang logins per address (IPv6: per /64) per minute.
+limits.max_sessions=1000
+# Connections that haven't finished logging in yet (they can't fill the whole relay).
+limits.max_pending=200
+limits.logins_per_address_per_minute=6
+# UDP voice sessions that may point at one IP address.
+limits.voice_sessions_per_ip=4
+# SVC sends 50 frames/s while talking; this leaves headroom for jitter.
+limits.mic_packets_per_second=75
+limits.control_messages_per_second=40
+
+log.debug=false

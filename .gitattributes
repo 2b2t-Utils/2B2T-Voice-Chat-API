@@ -1,0 +1,6 @@
+* text=auto
+# scripts and configs that run on Linux must keep LF even when committed from Windows
+*.sh text eol=lf
+deploy/** text eol=lf
+*.ps1 text eol=crlf
+*.jar binary

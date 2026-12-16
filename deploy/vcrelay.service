@@ -1,0 +1,50 @@
+# /etc/systemd/system/vcrelay.service
+[Unit]
+Description=vcrelay - Simple Voice Chat compatible voice relay
+After=network-online.target
+Wants=network-online.target
+# not installed yet (e.g. right after cloud-init): stay idle instead of failing; vcrelay-deploy starts it on upload
+ConditionPathExists=/opt/vcrelay/vcrelay.jar
+
+[Service]
+Type=simple
+User=vcrelay
+Group=vcrelay
+WorkingDirectory=/opt/vcrelay
+# out of memory = exit (and get restarted) instead of limping on with dead threads
+ExecStart=/usr/bin/java -Xms64m -Xmx256m -XX:+UseSerialGC -XX:+ExitOnOutOfMemoryError -jar /opt/vcrelay/vcrelay.jar /etc/vcrelay/relay.properties
+Restart=on-failure
+RestartSec=3
+# exit code 2 = bad config; don't hammer restarts on it
+RestartPreventExitStatus=2
+LimitNOFILE=65536
+MemoryMax=512M
+
+# hardening (no MemoryDenyWriteExecute: the JIT needs it)
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+UMask=0077
+ReadOnlyPaths=/etc/vcrelay /opt/vcrelay
+
+[Install]
+WantedBy=multi-user.target
