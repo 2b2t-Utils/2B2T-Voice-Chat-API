@@ -168,3 +168,7 @@ build.sh / build.ps1   build scripts (JDK 21+, no downloads)
 - [docs/control-protocol.md](docs/control-protocol.md): the relay protocol, routing rules, security model, and what a
   client must do
 - [docs/svc-protocol-analysis.md](docs/svc-protocol-analysis.md): the SVC 2.6.28 teardown everything is built from
+
+## License
+
+MIT, see [LICENSE](LICENSE).
