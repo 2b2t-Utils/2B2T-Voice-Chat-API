@@ -27,7 +27,7 @@ The repo has the relay server, the wire codec, and the Minecraft-free client cor
  player A                          your relay (VPS)                         player B
  client mod --- wss://.../v1/control ---> login, routing, presence <--- wss --- client mod
      \                                       |                                  /
-      `------------- UDP :24454 (encrypted Opus voice) ---- relay ---- UDP -----'
+      `---------- UDP :24454 (end-to-end encrypted Opus) --- relay --- UDP -----'
 ```
 
 - **Login:** the client proves the player's Minecraft account to Mojang, bound to your relay's name, exactly like
@@ -37,6 +37,10 @@ The repo has the relay server, the wire codec, and the Minecraft-free client cor
   modified client can't listen in from outside your render distance.
 - **Which server:** the relay only serves the Minecraft servers you allow (`servers.allowed`). For 2b2t it also checks
   2b2t's public live player list, so only players really on the main server get voice.
+- **End-to-end:** each speaker seals its voice with its own key, which its client hands only to the players it sees in
+  range, signed with the account's Mojang chat key. Only that key's public half leaves the game. The relay forwards
+  ciphertext and can't listen in, even though it routes everything. It does still see who is near whom and when they
+  talk.
 
 ## Requirements
 
@@ -117,13 +121,17 @@ two clients logged into the relay as the same player keep kicking each other.
 | `voice turns on once you're on 2b2t's main server` | expected while in 2b2t's queue (presence check) |
 | `this voice relay doesn't serve this server` | add the server to `servers.allowed` |
 | `session expired please restart` | Mojang refused the game's login session: restart the game |
+| `end-to-end voice needs your account's Mojang chat key` | the game has no chat key for the account (chat turned off in its Microsoft settings, or Mojang unreachable). Nobody can hear that player until it has one |
+| `voice relay and this mod are different versions` | the relay or the client is from before end-to-end voice: update the older one |
 
 ## Writing your own client
 
 To add voice chat to your own client, start from the Client Example's porting guide. To write a client from scratch,
 [docs/control-protocol.md](docs/control-protocol.md) has everything it needs. The Minecraft-free core in `shim/`
-(`RelayLink`, `SafeText`, `ServerMatcher`, `ShimConfig`) does the relay side for you: the login, the hostile-relay
-checks and reconnects.
+(`RelayLink`, `E2e`, `SafeText`, `ServerMatcher`, `ShimConfig`) does the relay side for you: the login, end-to-end
+encryption, the hostile-relay checks and reconnects. Your client implements `ProfileKeys`, which lets the game sign the
+session's voice identity with its chat key (the core never gets the private key), and runs every microphone frame
+through `seal` and every sound frame through `open`.
 
 ## Build guide
 

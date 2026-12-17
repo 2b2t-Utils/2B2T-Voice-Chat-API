@@ -111,6 +111,17 @@ final class FakeClient implements AutoCloseable {
         }
     }
 
+    void expectNo(Class<? extends ControlPayload> type, long millis) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + millis;
+        long left;
+        while ((left = deadline - System.currentTimeMillis()) > 0) {
+            ControlPayload next = control.poll(left, TimeUnit.MILLISECONDS);
+            if (type.isInstance(next)) {
+                throw new AssertionError(name + " got a " + type.getSimpleName() + " it should not: " + next);
+            }
+        }
+    }
+
     vcrelay.codec.PlayerState expectState(UUID player, java.util.function.Predicate<vcrelay.codec.PlayerState> test)
             throws InterruptedException {
         long deadline = System.currentTimeMillis() + TIMEOUT_MS;

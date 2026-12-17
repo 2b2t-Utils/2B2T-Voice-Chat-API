@@ -163,6 +163,54 @@ public final class RelayTests {
         }
     }
 
+    public static void testE2eKeyTrafficOnlyPassesBetweenPlayersWhoSeeEachOther() throws Exception {
+        try (RelayServer relay = start();
+             FakeClient alice = onVoice(relay, "alice");
+             FakeClient bob = onVoice(relay, "bob");
+             FakeClient mallory = onVoice(relay, "mallory")) {
+            alice.sees(bob.uuid, 10);
+            bob.sees(alice.uuid, 10);
+            mallory.sees(alice.uuid, 1, bob.uuid, 1); // one-sided: nobody has mallory loaded
+            settle();
+            byte[] blob = {1, 1, 42, 7};
+            alice.send(new ControlPayload.E2e(List.of(new ControlPayload.E2eEntry(bob.uuid, blob))));
+            ControlPayload.E2e got = bob.expect(ControlPayload.E2e.class);
+            Check.equal(alice.uuid, got.entries().get(0).peer(), "the relay names the real sender");
+            Check.bytes(blob, got.entries().get(0).blob(), "and passes the bytes through untouched");
+            mallory.send(new ControlPayload.E2e(List.of(new ControlPayload.E2eEntry(alice.uuid, blob),
+                    new ControlPayload.E2eEntry(bob.uuid, blob))));
+            alice.send(new ControlPayload.E2e(List.of(new ControlPayload.E2eEntry(mallory.uuid, blob))));
+            alice.expectNo(ControlPayload.E2e.class, 300);
+            bob.expectNo(ControlPayload.E2e.class, 1);
+            mallory.expectNo(ControlPayload.E2e.class, 1);
+        }
+    }
+
+    public static void testE2eKeyTrafficIsBudgeted() throws Exception {
+        try (RelayServer relay = start("limits.e2e_entries_per_second", "5");
+             FakeClient alice = onVoice(relay, "alice");
+             FakeClient bob = onVoice(relay, "bob")) {
+            alice.sees(bob.uuid, 10);
+            bob.sees(alice.uuid, 10);
+            settle();
+            List<ControlPayload.E2eEntry> batch = new java.util.ArrayList<>();
+            for (int i = 0; i < ControlPayload.E2E_MAX_ENTRIES; i++) {
+                batch.add(new ControlPayload.E2eEntry(bob.uuid, new byte[]{1, 1, (byte) i}));
+            }
+            alice.send(new ControlPayload.E2e(batch));
+            settle();
+            int delivered = 0;
+            while (bob.control.poll() instanceof ControlPayload payload) {
+                if (payload instanceof ControlPayload.E2e) {
+                    delivered++;
+                }
+            }
+            Check.equal(20, delivered, "a burst of 4 s worth (5/s), the rest dropped");
+            alice.sees(bob.uuid, 10); // and alice is still connected
+            alice.expectNo(ControlPayload.RelayError.class, 200);
+        }
+    }
+
     public static void testGroupsAreOffUnlessTurnedOn() {
         Check.equal(false, RelayConfig.fromProperties(new Properties()).groupsEnabled, "code default: proximity only");
     }

@@ -123,9 +123,10 @@ public final class RelayServer implements AutoCloseable {
     private void statsTick() {
         try {
             Relay.Stats stats = relay.stats();
-            Log.info("stats: %d players (%d on voice), %d servers, %d groups; udp rx=%d tx=%d dropped=%d replayed=%d over-budget=%d%s",
+            Log.info("stats: %d players (%d on voice), %d servers, %d groups; udp rx=%d tx=%d dropped=%d replayed=%d over-budget=%d; e2e fwd=%d dropped=%d%s",
                     stats.players(), stats.voiceConnected(), stats.scopes(), stats.groups(),
                     voice.received.get(), voice.sent.get(), voice.dropped.get(), relay.replayed.get(), relay.overBudget.get(),
+                    relay.e2eForwarded.get(), relay.e2eDropped.get(),
                     !presence.enabled() ? "" : presence.stale() ? "; presence: stale, not enforcing"
                             : "; presence: " + presence.onlineCount() + " on 2b2t");
         } catch (RuntimeException e) {

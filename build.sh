@@ -27,7 +27,7 @@ case "${1:-}" in
       find shim/src/main/java/vcrelay/shim -maxdepth 1 -name '*.java'; } > "$OUT/test-sources.txt"
     javac "${JAVAC_FLAGS[@]}" -cp "$OUT/classes/main" -d "$OUT/classes/test" @"$OUT/test-sources.txt"
     java -cp "$OUT/classes/main${SEP}$OUT/classes/test" vcrelay.testkit.TestRunner \
-      vcrelay.codec.CodecTests vcrelay.relay.RelayTests vcrelay.relay.RelaySecurityTests vcrelay.relay.PresenceTests vcrelay.shim.ShimTests vcrelay.shim.HostileRelayTests
+      vcrelay.codec.CodecTests vcrelay.relay.RelayTests vcrelay.relay.RelaySecurityTests vcrelay.relay.PresenceTests vcrelay.shim.ShimTests vcrelay.shim.HostileRelayTests vcrelay.shim.E2eTests
     ;;
   diff)
     if [ $# -lt 3 ]; then

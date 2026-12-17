@@ -63,6 +63,7 @@ public final class RelayConfig {
     public final int loginsPerAddressPerMinute;
     public final double micPacketsPerSecond;
     public final double controlMessagesPerSecond;
+    public final double e2eEntriesPerSecond;
 
     public final boolean debug;
 
@@ -126,6 +127,7 @@ public final class RelayConfig {
         loginsPerAddressPerMinute = intRange(p, "limits.logins_per_address_per_minute", 6, 1, 10_000);
         micPacketsPerSecond = dbl(p, "limits.mic_packets_per_second", 75, 1, 10_000);
         controlMessagesPerSecond = dbl(p, "limits.control_messages_per_second", 40, 1, 10_000);
+        e2eEntriesPerSecond = dbl(p, "limits.e2e_entries_per_second", 100, 1, 10_000);
 
         debug = bool(p, "log.debug", false);
     }

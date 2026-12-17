@@ -38,7 +38,7 @@ switch ($Target) {
         Write-Lines $sources "build/test-sources.txt"
         Invoke-Checked javac ($flags + @("-cp", "build/classes/main", "-d", "build/classes/test", "@build/test-sources.txt"))
         Invoke-Checked java @("-cp", "build/classes/main;build/classes/test", "vcrelay.testkit.TestRunner",
-            "vcrelay.codec.CodecTests", "vcrelay.relay.RelayTests", "vcrelay.relay.RelaySecurityTests", "vcrelay.relay.PresenceTests", "vcrelay.shim.ShimTests", "vcrelay.shim.HostileRelayTests")
+            "vcrelay.codec.CodecTests", "vcrelay.relay.RelayTests", "vcrelay.relay.RelaySecurityTests", "vcrelay.relay.PresenceTests", "vcrelay.shim.ShimTests", "vcrelay.shim.HostileRelayTests", "vcrelay.shim.E2eTests")
     }
     "diff" {
         if ($Rest.Count -lt 2) { Write-Error "usage: .\build.ps1 diff <voicechat-bukkit.jar> <netty jar>..." }

@@ -33,6 +33,8 @@ final class Relay {
     private final ReplayFilter replays = new ReplayFilter();
     final java.util.concurrent.atomic.AtomicLong replayed = new java.util.concurrent.atomic.AtomicLong();
     final java.util.concurrent.atomic.AtomicLong overBudget = new java.util.concurrent.atomic.AtomicLong();
+    final java.util.concurrent.atomic.AtomicLong e2eForwarded = new java.util.concurrent.atomic.AtomicLong();
+    final java.util.concurrent.atomic.AtomicLong e2eDropped = new java.util.concurrent.atomic.AtomicLong();
 
     private final RelayConfig config;
     private final java.util.function.Predicate<UUID> voiceAllowed;
@@ -63,6 +65,7 @@ final class Relay {
         final RateLimiter micLimit = new RateLimiter(config.micPacketsPerSecond, config.micPacketsPerSecond);
         final RateLimiter voiceLimit = new RateLimiter(config.micPacketsPerSecond + 25, (config.micPacketsPerSecond + 25) * 2);
         final RateLimiter groupLimit = new RateLimiter(1, 3);
+        final RateLimiter e2eLimit = new RateLimiter(config.e2eEntriesPerSecond, config.e2eEntriesPerSecond * 4);
 
         Secret secret;
         VoiceConn conn;
@@ -251,6 +254,7 @@ final class Relay {
                 }
             }
             case ControlPayload.Visible visible -> onVisible(player, visible);
+            case ControlPayload.E2e e2e -> onE2e(player, e2e);
             default -> session.sendError("unexpected", "unexpected message on " + payload.channel());
         }
     }
@@ -297,6 +301,26 @@ final class Relay {
         }
         player.visible = Collections.unmodifiableMap(visible);
         player.visibleAt = now();
+    }
+
+    // key traffic for end-to-end voice. the relay can't read it and only passes it between two players who both report
+    // each other right now, so nobody can spam a player who isn't actually near them
+    private void onE2e(Player player, ControlPayload.E2e message) {
+        long now = now();
+        for (ControlPayload.E2eEntry entry : message.entries()) {
+            if (!player.e2eLimit.tryAcquire()) {
+                e2eDropped.addAndGet(1);
+                continue;
+            }
+            Player target = player.scope.members.get(entry.peer());
+            if (target == null || target == player || !target.statesInitialized
+                    || player.distanceTo(target.uuid, now) == null || target.distanceTo(player.uuid, now) == null) {
+                e2eDropped.incrementAndGet();
+                continue;
+            }
+            target.session.send(new ControlPayload.E2e(List.of(new ControlPayload.E2eEntry(player.uuid, entry.blob()))));
+            e2eForwarded.incrementAndGet();
+        }
     }
 
     // every group change is sent to everyone on the server: one player can't make the relay do it 40 times a second

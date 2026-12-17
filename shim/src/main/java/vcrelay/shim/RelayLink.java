@@ -6,6 +6,7 @@ import vcrelay.codec.CodecException;
 import vcrelay.codec.ControlPayload;
 import vcrelay.codec.MojangHash;
 import vcrelay.codec.PlayerState;
+import vcrelay.codec.Secret;
 import vcrelay.codec.ServerName;
 
 import java.io.ByteArrayOutputStream;
@@ -60,6 +61,9 @@ public final class RelayLink implements AutoCloseable {
     static final float WHISPER_BAND = 24f;
     static final double DEFAULT_VOICE_DISTANCE = 48;
     static final int MAX_VISIBLE_SENT = 256;
+    static final long E2E_FLUSH_MS = 100;
+    static final int E2E_BATCH_BYTES = 48 << 10;
+    static final int E2E_BATCHES_PER_FLUSH = 2;
 
     private static final Pattern NONCE = Pattern.compile("[0-9a-f]{16,64}");
     private static final Pattern PLAYER_NAME = Pattern.compile("[A-Za-z0-9_]{1,16}");
@@ -92,6 +96,9 @@ public final class RelayLink implements AutoCloseable {
     private final long initialBackoffMs;
     private final ScheduledExecutorService executor;
     private final HttpClient http;
+    private final E2e e2e;
+    private final java.util.concurrent.atomic.AtomicBoolean e2eFlushPending = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile Secret voiceSecret;
     private final AtomicInteger dropped = new AtomicInteger();
     private final java.util.concurrent.atomic.AtomicLong dropWindowStart = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
     private final java.util.concurrent.atomic.AtomicLong queuedBytes = new java.util.concurrent.atomic.AtomicLong();
@@ -122,11 +129,12 @@ public final class RelayLink implements AutoCloseable {
     private long lastSentNanos;
     private String lastStatus;
 
-    public RelayLink(URI uri, String mcServer, String clientVersion, Listener listener) {
-        this(uri, mcServer, clientVersion, listener, 1000);
+    public RelayLink(URI uri, String mcServer, String clientVersion, Listener listener, ProfileKeys profileKeys) {
+        this(uri, mcServer, clientVersion, listener, profileKeys, 1000);
     }
 
-    RelayLink(URI uri, String mcServer, String clientVersion, Listener listener, long initialBackoffMs) {
+    RelayLink(URI uri, String mcServer, String clientVersion, Listener listener, ProfileKeys profileKeys,
+              long initialBackoffMs) {
         this.uri = uri;
         this.relayHost = ServerName.normalize(uri.getHost());
         this.mcServer = mcServer;
@@ -140,6 +148,8 @@ public final class RelayLink implements AutoCloseable {
             return thread;
         });
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+        this.e2e = new E2e(profileKeys, System::currentTimeMillis, this::scheduleE2eFlush,
+                message -> post(() -> status(message, true)));
     }
 
     public void start() {
@@ -157,6 +167,16 @@ public final class RelayLink implements AutoCloseable {
 
     public String mcServer() {
         return mcServer;
+    }
+
+    // seals outgoing and opens incoming voice frames
+    public E2e e2e() {
+        return e2e;
+    }
+
+    // the secret of the current voice session, for code that sits between SVC and its UDP socket
+    public Secret voiceSecret() {
+        return voiceSecret;
     }
 
     public void sendVoicechat(String channel, byte[] body) {
@@ -199,7 +219,40 @@ public final class RelayLink implements AutoCloseable {
                 }
             }
             transmit(ControlPayload.encodeFrame(new ControlPayload.Visible(banded)));
+            e2e.onVisible(banded, whisper); // after the report, so the relay already knows who we see
+            flushE2e();
         });
+    }
+
+    private void scheduleE2eFlush() {
+        if (!e2eFlushPending.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.schedule(() -> {
+                e2eFlushPending.set(false);
+                post(this::flushE2e);
+            }, E2E_FLUSH_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            e2eFlushPending.set(false);
+        }
+    }
+
+    // batched and paced, so key traffic stays far below the relay's per-connection message limit
+    private void flushE2e() {
+        if (state != State.AUTHED) {
+            return;
+        }
+        for (int i = 0; i < E2E_BATCHES_PER_FLUSH; i++) {
+            List<ControlPayload.E2eEntry> batch = e2e.drain(E2E_BATCH_BYTES);
+            if (batch.isEmpty()) {
+                return;
+            }
+            transmit(ControlPayload.encodeFrame(new ControlPayload.E2e(batch)));
+        }
+        if (e2e.pending()) {
+            scheduleE2eFlush();
+        }
     }
 
     @Override
@@ -283,6 +336,10 @@ public final class RelayLink implements AutoCloseable {
             onAuthOk(ok);
         } else if (payload instanceof ControlPayload.RelayError error) {
             onRelayError(error);
+        } else if (payload instanceof ControlPayload.E2e message && state == State.AUTHED) {
+            for (ControlPayload.E2eEntry entry : message.entries()) {
+                e2e.onMessage(entry.peer(), entry.blob());
+            }
         }
     }
 
@@ -395,6 +452,8 @@ public final class RelayLink implements AutoCloseable {
             voiceDistance = Math.max(MIN_BAND, Math.min(DEFAULT_VOICE_DISTANCE, secret.voiceDistance()));
             distancePinned = true;
         }
+        voiceSecret = secret.secret();
+        e2e.newVoiceSession();
         return null;
     }
 
@@ -460,6 +519,7 @@ public final class RelayLink implements AutoCloseable {
         while (!queued.isEmpty()) {
             transmit(queued.pollFirst());
         }
+        e2e.start(ok.player());
         listener.onAuthenticated(ok.player(), ok.name(), reconnect);
     }
 
@@ -478,7 +538,7 @@ public final class RelayLink implements AutoCloseable {
             case "auth_failed" -> "voice relay couldn't verify your account, retrying";
             case "auth_timeout" -> "voice relay login took too long, retrying";
             case "incompatible_version" -> "voice relay doesn't support this Simple Voice Chat version";
-            case "unsupported_protocol" -> "voice relay needs a newer vcrelay shim";
+            case "unsupported_protocol" -> "voice relay and this mod are different versions; update whichever is older";
             case "not_on_2b2t" -> "voice turns on once you're on 2b2t's main server (not in the queue)";
             case "groups_disabled" -> "groups are off on this voice relay";
             case "bad_server", "bad_username" -> "voice relay refused this connection";
@@ -523,6 +583,7 @@ public final class RelayLink implements AutoCloseable {
             queued.clear();
             secretsOwed = 0;
         }
+        e2e.relayLost();
         if (reason != null && !lossAnnounced) {
             status(everAuthed ? "lost connection to the voice relay, reconnecting" : reason + ", retrying", true);
             lossAnnounced = true;

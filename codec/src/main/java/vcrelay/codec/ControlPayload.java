@@ -6,10 +6,12 @@ import java.util.Objects;
 import java.util.UUID;
 
 public sealed interface ControlPayload {
-    int RELAY_PROTOCOL_VERSION = 2;
+    int RELAY_PROTOCOL_VERSION = 3;
     int CHANNEL_MAX = 64;
     int VISIBLE_MAX_ENTRIES = 512;
     int STATES_MAX_ENTRIES = 65_536;
+    int E2E_MAX_ENTRIES = 32;
+    int E2E_MAX_BLOB = 2048;
 
     String channel();
 
@@ -53,6 +55,7 @@ public sealed interface ControlPayload {
             case Verify.CHANNEL -> new Verify(buf.readUtf(16));
             case AuthOk.CHANNEL -> AuthOk.read(buf);
             case Visible.CHANNEL -> Visible.read(buf);
+            case E2e.CHANNEL -> E2e.read(buf);
             case RelayError.CHANNEL -> new RelayError(buf.readUtf(64), buf.readUtf(512));
             default -> throw new CodecException("unknown channel " + channel);
         };
@@ -476,6 +479,55 @@ public sealed interface ControlPayload {
                 players.add(new Seen(player, distance));
             }
             return new Visible(players);
+        }
+    }
+
+    record E2eEntry(UUID peer, byte[] blob) {
+        public E2eEntry {
+            Objects.requireNonNull(peer, "peer");
+            Objects.requireNonNull(blob, "blob");
+            if (blob.length > E2E_MAX_BLOB) {
+                throw new CodecException("e2e message too large (" + blob.length + " > " + E2E_MAX_BLOB + ")");
+            }
+        }
+    }
+
+    // end-to-end key traffic, opaque to the relay. client -> relay: peer is the recipient. relay -> client: the sender.
+    record E2e(List<E2eEntry> entries) implements ControlPayload {
+        public static final String CHANNEL = "vcrelay:e2e";
+
+        public E2e {
+            entries = List.copyOf(entries);
+            if (entries.isEmpty() || entries.size() > E2E_MAX_ENTRIES) {
+                throw new CodecException("bad e2e entry count " + entries.size());
+            }
+        }
+
+        @Override
+        public String channel() {
+            return CHANNEL;
+        }
+
+        @Override
+        public void writeBody(Buf buf) {
+            buf.writeVarInt(entries.size());
+            for (E2eEntry entry : entries) {
+                buf.writeUuid(entry.peer());
+                buf.writeByteArray(entry.blob());
+            }
+        }
+
+        static E2e read(Buf buf) {
+            int count = buf.readVarInt();
+            if (count < 1 || count > E2E_MAX_ENTRIES) {
+                throw new CodecException("bad e2e entry count " + count);
+            }
+            List<E2eEntry> entries = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                UUID peer = buf.readUuid();
+                entries.add(new E2eEntry(peer, buf.readByteArray(E2E_MAX_BLOB)));
+            }
+            return new E2e(entries);
         }
     }
 

@@ -205,18 +205,25 @@ public final class CodecTests {
                 new ControlPayload.AuthOk(U1, "Notch", "token", 123L),
                 new ControlPayload.Visible(List.of(new ControlPayload.Seen(U1, 3.5f), new ControlPayload.Seen(U2, 47.9f))),
                 new ControlPayload.Visible(List.of()),
+                new ControlPayload.E2e(List.of(new ControlPayload.E2eEntry(U1, new byte[]{1, 1, 9}),
+                        new ControlPayload.E2eEntry(U2, new byte[ControlPayload.E2E_MAX_BLOB]))),
                 new ControlPayload.RelayError("auth_failed", "nope"));
         for (ControlPayload payload : payloads) {
             byte[] frame = ControlPayload.encodeFrame(payload);
             ControlPayload decoded = ControlPayload.decodeFrame(frame);
             Check.equal(payload.getClass(), decoded.getClass(), "type of " + payload.channel());
             Check.bytes(frame, ControlPayload.encodeFrame(decoded), "round trip of " + payload.channel());
-            if (!(payload instanceof ControlPayload.SecretInfo)) {
+            if (!(payload instanceof ControlPayload.SecretInfo) && !(payload instanceof ControlPayload.E2e)) {
                 Check.equal(payload, decoded, "record equality of " + payload.channel());
             }
         }
         Check.throwsA(CodecException.class, () -> ControlPayload.decodeFrame(new Buf().writeUtf("voicechat:nope").toByteArray()),
                 "unknown channel");
+        Check.throwsA(CodecException.class, () -> new ControlPayload.E2eEntry(U1, new byte[ControlPayload.E2E_MAX_BLOB + 1]),
+                "oversized e2e message");
+        Check.throwsA(CodecException.class, () -> new ControlPayload.E2e(List.of()), "empty e2e batch");
+        Buf tooMany = new Buf().writeUtf("vcrelay:e2e").writeVarInt(ControlPayload.E2E_MAX_ENTRIES + 1);
+        Check.throwsA(CodecException.class, () -> ControlPayload.decodeFrame(tooMany.toByteArray()), "too many e2e entries");
     }
 
     public static void testGroupTypeDecodeIsLenientLikeStock() {
@@ -239,14 +246,16 @@ public final class CodecTests {
     public static void testDecodersOnlyEverThrowCodecException() {
         java.util.Random random = new java.util.Random(20261216);
         String[] channels = {"vcrelay:auth_ok", "vcrelay:challenge", "vcrelay:error", "vcrelay:hello", "vcrelay:verify",
-                "vcrelay:visible", "voicechat:add_group", "voicechat:create_group", "voicechat:joined_group",
+                "vcrelay:visible", "vcrelay:e2e", "voicechat:add_group", "voicechat:create_group", "voicechat:joined_group",
                 "voicechat:leave_group", "voicechat:remove_group", "voicechat:remove_state", "voicechat:request_secret",
                 "voicechat:secret", "voicechat:set_group", "voicechat:state", "voicechat:states", "voicechat:update_state"};
         java.util.List<byte[]> seeds = java.util.List.of(
                 ControlPayload.encodeFrame(new ControlPayload.Hello(ControlPayload.RELAY_PROTOCOL_VERSION, "x/1", "2b2t.org", "tok")),
                 ControlPayload.encodeFrame(new ControlPayload.States(java.util.List.of(
                         new PlayerState(false, false, UUID.randomUUID(), "alice", null)))),
-                ControlPayload.encodeFrame(new ControlPayload.Visible(java.util.List.of(new ControlPayload.Seen(UUID.randomUUID(), 5f)))));
+                ControlPayload.encodeFrame(new ControlPayload.Visible(java.util.List.of(new ControlPayload.Seen(UUID.randomUUID(), 5f)))),
+                ControlPayload.encodeFrame(new ControlPayload.E2e(java.util.List.of(
+                        new ControlPayload.E2eEntry(UUID.randomUUID(), new byte[]{1, 1, 2, 3})))));
         Secret secret = Secret.random();
         long start = System.nanoTime();
         int inputs = 0;

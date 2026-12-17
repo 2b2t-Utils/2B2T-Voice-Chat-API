@@ -1,4 +1,4 @@
-# vcrelay control protocol (v2)
+# vcrelay control protocol (v3)
 
 The contract between the relay and a client. The voice plane (UDP) is stock SVC and is described in
 [svc-protocol-analysis.md](svc-protocol-analysis.md) §4.
@@ -12,7 +12,7 @@ VarInt-prefixed UTF-8 strings, big-endian ints, UUID as two big-endian longs. `o
 **Handshake:**
 
 ```
-client -> vcrelay:hello      int protocol(=2), utf(64) clientVersion, utf(255) mcServerHost, optional utf(128) resumeToken
+client -> vcrelay:hello      int protocol(=3), utf(64) clientVersion, utf(255) mcServerHost, optional utf(128) resumeToken
        <- vcrelay:challenge  utf(64) nonce, utf(255) relayHost      (skipped if the resume token is valid)
        client: serverId = MojangHash.relayServerId(<host of the relay_url it dialled>, nonce)
                         = minecraftHexSha1("vcrelay-auth:" + host + ":" + nonce)
@@ -46,8 +46,8 @@ the websocket:
 | client -> relay | `voicechat:request_secret`, `update_state`, `create_group`, `set_group`, `leave_group` |
 | relay -> client | `voicechat:secret`, `state`, `states`, `remove_state`, `add_group`, `remove_group`, `joined_group` |
 
-`voicechat:secret` carries the relay's UDP endpoint as `voiceHost`, and from there official SVC does the UDP side by
-itself, unmodified.
+`voicechat:secret` carries the relay's UDP endpoint as `voiceHost`, and from there official SVC does the UDP side
+itself. The bridge only wraps SVC's UDP socket to add the end-to-end layer (below).
 
 **Groups** (`create_group` / `set_group` / `leave_group`) only exist when the relay sets `groups.enabled=true`. The
 default deployment is proximity chat only: `voicechat:secret` says `groupsEnabled=false`, so SVC disables its group
@@ -74,6 +74,47 @@ hears you, whatever their (modified) client claims about distances. This is enfo
 (`RelaySecurityTests.testFarAwayEavesdropperHearsNothing`). What no relay can prevent: someone who really is near you
 recording what they hear.
 
+**End-to-end voice:**
+
+```
+client -> vcrelay:e2e   varint n, n x (uuid recipient, byteArray(2048) message)     (1 <= n <= 32)
+       <- vcrelay:e2e   varint 1, uuid sender, byteArray(2048) message
+```
+
+Every Opus frame is sealed with the speaker's own key before it leaves the game, so the relay only ever forwards
+ciphertext. SVC's own per-session encryption is still there underneath; that outer layer is what the relay opens to
+route. The relay passes `vcrelay:e2e` messages only between two players who both report each other right now
+(`limits.e2e_entries_per_second`, default 100 with a 4 s burst) and can't read them. Each message starts with a type
+byte (1 `IDENT`, 2 `KEY`, 3 `NEED_KEY`) and a version byte (1). The client core's `E2e` implements all of this.
+
+- **Identity (`IDENT`):** per relay session, each client makes an X25519 key pair and signs
+  `"vcrelay-e2e-v1 identity", 0, uuid, key, expiry` with the account's Mojang chat key, the one Minecraft signs chat
+  with. The game does that signing itself: the voice code never holds the private half, which never leaves the game.
+  The message carries only the public half and Mojang's certificate for it, the same two things the game already gives
+  every server you join, so every other client checks it against Mojang's key inside the game: the relay can't slip in
+  a key of its own, and an identity only counts for the UUID it names. The signed bytes can never pass for a signed
+  chat message (those start with the int 1), so the signature can't be used to send or report chat in anyone's name.
+- **Sender keys (`KEY`):** a speaker has two AES-256 keys, one for voice and one for whispers. **Only the speaker's
+  client decides who gets them:** the players it renders within 48 blocks (24 for the whisper key), never a list from
+  the relay. A key travels sealed with AES-GCM under a key both players derive from their X25519 keys (HKDF-SHA256,
+  bound to both UUIDs and both public keys).
+- **Rotation:** a new key whenever someone comes into or leaves range (at most every 2 s, announced 0.5 s before it's
+  first used), every 10 minutes, and whenever the voice connection or the microphone restarts. Someone who walks away
+  can't read your audio after about 3 s even if a relay keeps forwarding it to them, and someone who arrives can't read
+  what was sealed before (beyond the last 2 s at most).
+- **Frames:** `0xE2, slot, int epoch, 12-byte nonce, AES-256-GCM(u16 length + opus + zeros to a multiple of 64)`,
+  with the sender's UUID, sequence number, slot and epoch as associated data. A relay can't pass a frame off as
+  someone else's, change its sequence number, make a whisper loud, or replay it (a replay window per key). The padding
+  hides most of Opus's frame-size variation.
+- **Recovery (`NEED_KEY`):** a listener that gets a frame it has no key for asks the speaker (at most every 2 s) and
+  sends its own identity along. The speaker answers with its identity and keys, if the listener is in its range.
+- **Fail closed:** nothing is ever sent or played unsealed. Group and location sounds have no keys, so they're dropped.
+  An account without a Mojang chat key can't make an identity, and nobody can hear it.
+
+**What whoever runs the relay can still see:** who is near whom and when, when each player talks and roughly how much
+(packet timing and padded sizes), usernames, UUIDs and IP addresses. Not what anyone says. It can drop or delay voice,
+which nothing can prevent.
+
 **Errors:** `vcrelay:error` = `utf(64) code, utf(512) message`. Codes: `unsupported_protocol`, `expected_hello`,
 `expected_verify`, `bad_server`, `server_not_allowed`, `bad_username`, `auth_failed`, `replaced`, `bad_payload`,
 `rate_limited`, `unexpected`, `incompatible_version`, `groups_disabled`, `invalid_group`, `too_many_groups`,
@@ -93,12 +134,18 @@ implementation has to:
 5. Treat `replaced`, `server_not_allowed`, `unsupported_protocol`, `bad_server` and `bad_username` as final (don't
    reconnect until the next server join), and back off exponentially on everything else.
 6. After a reconnect the relay has forgotten the voice session: request a new secret (the Voice Chat Bridge re-runs SVC's join flow).
+7. Seal every microphone frame with `RelayLink.e2e().seal(...)` and open every sound frame with `open(...)` before it
+   reaches the decoder, dropping anything that returns null. Give `RelayLink` a `ProfileKeys`: the chat key's public
+   half, Mojang's certificate for it and a signer, bound to that key, that has the game sign
+   `ProfileKeys.identityStatement(...)` and nothing else; plus Mojang's validator for everyone else's. The core never
+   gets the private key.
 
 ## Security model
 
 - **Identity:** Mojang `hasJoined`, bound to the relay's name (above). Nobody can claim an account they don't own,
   and a relay can't misuse your login. `insecure_offline` exists only for tests and logs a loud warning.
-- **Voice:** a per-session 16-byte AES-GCM key handed out over the (TLS) control channel, the UDP address is bound on
+- **Voice:** end-to-end (above): the relay never has the keys to the audio. Underneath, stock SVC's own layer: a
+  per-session 16-byte AES-GCM key handed out over the (TLS) control channel, the UDP address is bound on
   first authenticate, and the relay never answers an unauthenticated datagram. On top of stock SVC, the relay drops
   **replays**: it remembers the IVs of recent datagrams (every genuine one has a fresh random IV) and keeps a
   per-connection window over mic sequence numbers that still allows a client to restart its mic from 0. At most
@@ -110,7 +157,7 @@ implementation has to:
 - **Privacy:** no coordinates are ever sent. States go only to yourself, your group, and mutually visible players.
   Group membership is shown only to fellow members. Recording is off by default.
 - **Abuse limits:** sessions per IP (IPv6 per /64) and for the whole relay, Mojang logins per address per minute,
-  control messages/s, pings/s, mic packets/s, Opus <= 1275 bytes, packet <= 2048 bytes, groups per server, visibility
+  control messages/s, end-to-end messages/s, pings/s, mic packets/s, Opus <= 1275 bytes, packet <= 2048 bytes, groups per server, visibility
   entries, a 20 s login deadline. Websocket upgrades from browsers (an `Origin` header) are refused, so a web page
   can't use its visitors to open connections. A client that stops reading is dropped after 10 s of blocked writes
   and can never stall other sessions. Whisper and voice range need both players' reports to agree.

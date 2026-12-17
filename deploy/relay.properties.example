@@ -80,5 +80,7 @@ limits.voice_sessions_per_ip=4
 # SVC sends 50 frames/s while talking; this leaves headroom for jitter.
 limits.mic_packets_per_second=75
 limits.control_messages_per_second=40
+# End-to-end key messages a player may send per second (key changes when people come and go; batched).
+limits.e2e_entries_per_second=100
 
 log.debug=false

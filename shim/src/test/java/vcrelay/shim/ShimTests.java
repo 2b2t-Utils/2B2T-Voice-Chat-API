@@ -91,6 +91,45 @@ public final class ShimTests {
         }
     }
 
+    public static void testVoiceIsEndToEndThroughARealRelay() throws Exception {
+        try (RelayServer relay = startRelay()) {
+            URI uri = controlUri(relay.controlPort(), relay);
+            FakeShim alice = new FakeShim("alice");
+            FakeShim bob = new FakeShim("bob");
+            FakeShim carol = new FakeShim("carol");
+            RelayLink a = alice.link(uri, "2b2t.org");
+            RelayLink b = bob.link(uri, "2b2t.org");
+            RelayLink c = carol.link(uri, "2b2t.org");
+            for (RelayLink link : List.of(a, b, c)) {
+                link.start();
+                link.sendVoicechat("voicechat:request_secret", requestSecret());
+            }
+            for (FakeShim shim : List.of(alice, bob, carol)) {
+                shim.expectAuth();
+                shim.expectVoicechat("voicechat:secret");
+            }
+            UUID aliceId = offlineUuid("alice");
+            byte[] opus = "hello from alice".getBytes(StandardCharsets.UTF_8);
+            byte[] heard = null;
+            byte[] eavesdropped = null;
+            long deadline = System.currentTimeMillis() + TIMEOUT_MS;
+            for (long seq = 1; heard == null && System.currentTimeMillis() < deadline; seq++) {
+                a.sendVisible(List.of(new ControlPayload.Seen(offlineUuid("bob"), 12f)));
+                b.sendVisible(List.of(new ControlPayload.Seen(aliceId, 12f)));
+                c.sendVisible(List.of(new ControlPayload.Seen(aliceId, 12f))); // alice doesn't have carol loaded
+                Thread.sleep(100);
+                byte[] sealed = a.e2e().seal(seq, false, opus);
+                heard = b.e2e().open(aliceId, seq, false, sealed);
+                eavesdropped = eavesdropped != null ? eavesdropped : c.e2e().open(aliceId, seq, false, sealed);
+            }
+            Check.bytes(opus, heard, "bob opens what alice sealed, with keys that only passed through the relay sealed");
+            Check.isTrue(eavesdropped == null, "carol, outside alice's range, never could");
+            for (RelayLink link : List.of(a, b, c)) {
+                link.close();
+            }
+        }
+    }
+
     public static void testDroppedConnectionResumesWithoutMojangAndAsksForRejoin() throws Exception {
         try (RelayServer relay = startRelay(); TcpProxy proxy = new TcpProxy(relay.controlPort())) {
             FakeShim alice = new FakeShim("alice");
@@ -383,7 +422,7 @@ public final class ShimTests {
         }
 
         RelayLink link(URI uri, String server) {
-            return new RelayLink(uri, server, "shim-test/1", this, TEST_BACKOFF_MS);
+            return new RelayLink(uri, server, "shim-test/1", this, FakeMojang.REAL.keys(offlineUuid(name)), TEST_BACKOFF_MS);
         }
 
         @Override
