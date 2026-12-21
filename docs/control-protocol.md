@@ -138,7 +138,8 @@ implementation has to:
    reaches the decoder, dropping anything that returns null. Give `RelayLink` a `ProfileKeys`: the chat key's public
    half, Mojang's certificate for it and a signer, bound to that key, that has the game sign
    `ProfileKeys.identityStatement(...)` and nothing else; plus Mojang's validator for everyone else's. The core never
-   gets the private key.
+   gets the private key. `missingKeyHint()` can name a likely cause when the game has none (the official clients name
+   No Chat Reports when it's installed), and `RelayLink.debugLines(...)` is the readout behind their debug command.
 
 ## Security model
 

@@ -121,7 +121,8 @@ two clients logged into the relay as the same player keep kicking each other.
 | `voice turns on once you're on 2b2t's main server` | expected while in 2b2t's queue (presence check) |
 | `this voice relay doesn't serve this server` | add the server to `servers.allowed` |
 | `session expired please restart` | Mojang refused the game's login session: restart the game |
-| `end-to-end voice needs your account's Mojang chat key` | the game has no chat key for the account (chat turned off in its Microsoft settings, or Mojang unreachable). Nobody can hear that player until it has one |
+| `end-to-end voice needs your account's Mojang chat key` | the game has no chat key for the account: a mod like No Chat Reports blocks it (the message names it when it's installed), chat is turned off in the account's Microsoft settings, or Mojang is unreachable. Nobody can hear that player until it has one; the client keeps trying and says `end-to-end voice is on` once it works |
+| you're connected but nobody hears anyone | run the client's debug command (`/vc debug` in the VC Mod, `.vc debug` in the Meteor addon, the Rusher plugin and the client example, `/vcbridge debug` with the Voice Chat Bridge). It shows whether you have an end-to-end identity, whether your game can check Mojang's signatures, why each nearby player's identity was accepted or turned down, and how far your PC's clock is from the relay's |
 | `voice relay and this mod are different versions` | the relay or the client is from before end-to-end voice: update the older one |
 
 ## Writing your own client
@@ -131,7 +132,8 @@ To add voice chat to your own client, start from the Client Example's porting gu
 (`RelayLink`, `E2e`, `SafeText`, `ServerMatcher`, `ShimConfig`) does the relay side for you: the login, end-to-end
 encryption, the hostile-relay checks and reconnects. Your client implements `ProfileKeys`, which lets the game sign the
 session's voice identity with its chat key (the core never gets the private key), and runs every microphone frame
-through `seal` and every sound frame through `open`.
+through `seal` and every sound frame through `open`. For a debug command, `RelayLink.debugLines(...)` and
+`clockOffsetMillis()` give the readout the official clients show.
 
 ## Build guide
 

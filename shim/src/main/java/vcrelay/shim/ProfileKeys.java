@@ -24,6 +24,12 @@ public interface ProfileKeys {
     // true only if Mojang signed this public key (X.509) for this player, valid until expiresAtMillis
     boolean verify(UUID player, long expiresAtMillis, byte[] publicKey, byte[] mojangSignature);
 
+    // when the game has no chat key: a likely reason the client knows about (a mod that blocks chat keys, say), for
+    // the player to read, or null
+    default String missingKeyHint() {
+        return null;
+    }
+
     // the only bytes ever signed with the chat key: this player's end-to-end voice key and how long it's good for. They
     // start with a label, so they can never pass for a signed chat message (those start with the int 1).
     static byte[] identityStatement(UUID player, byte[] voiceKey, long expiresAtMillis) {

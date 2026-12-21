@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 
@@ -96,10 +97,22 @@ public final class E2eTests {
         }
 
         Node(String name, UUID uuid, Net net, ProfileKeys keys) {
+            this(name, uuid, net, keys, 0);
+        }
+
+        // a player whose PC clock is off by skewMillis
+        Node(String name, UUID uuid, Net net, ProfileKeys keys, long skewMillis) {
             this.name = name;
             this.uuid = uuid;
-            this.e2e = new E2e(keys, net.now::get, () -> { }, problems::add);
+            this.e2e = new E2e(keys, () -> net.now.get() + skewMillis, () -> { }, problems::add);
             e2e.start(uuid);
+        }
+
+        String debug(Net net) {
+            return String.join("\n", e2e.debugLines(id -> {
+                Node node = net.nodes.get(id);
+                return node == null ? null : node.name;
+            }));
         }
 
         void sees(Node other, float band) {
@@ -355,6 +368,126 @@ public final class E2eTests {
             Check.isTrue(java.util.Arrays.equals(statement, 0, label.length, label, 0, label.length), "it starts with the label");
             Check.isTrue(statement[0] != 0, "it can't pass for a signed chat message, which starts with the int 1");
         }
+    }
+
+    // a chat key that turns up later, like after the 2b2t queue, or one that's blocked, until `on` is set
+    static final class LateKeys implements ProfileKeys {
+        final ProfileKeys real;
+        final String hint;
+        volatile boolean on;
+
+        LateKeys(UUID player, String hint) {
+            this.real = FakeMojang.REAL.keys(player);
+            this.hint = hint;
+        }
+
+        @Override
+        public Own own() throws Exception {
+            return on ? real.own() : null;
+        }
+
+        @Override
+        public boolean verify(UUID player, long expiresAtMillis, byte[] publicKey, byte[] mojangSignature) {
+            return real.verify(player, expiresAtMillis, publicKey, mojangSignature);
+        }
+
+        @Override
+        public String missingKeyHint() {
+            return hint;
+        }
+    }
+
+    private static Node add(Net net, String name, java.util.function.Function<UUID, ProfileKeys> keys, long skew) {
+        UUID uuid = UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8));
+        Node node = new Node(name, uuid, net, keys.apply(uuid), skew);
+        net.nodes.put(uuid, node);
+        return node;
+    }
+
+    public static void testAChatKeyThatTurnsUpLaterIsPickedUp() {
+        Net net = new Net();
+        LateKeys[] keys = new LateKeys[1];
+        Node alice = add(net, "alice", id -> keys[0] = new LateKeys(id, null), 0);
+        Node bob = net.add("bob");
+        near(alice, bob, 48);
+        net.settle();
+        Check.equal(List.of(E2e.NO_CHAT_KEY), alice.problems, "alice is told, once");
+        Check.isTrue(bob.hear(alice.say(false)) == null, "nobody hears alice without her identity");
+        Check.isTrue(alice.debug(net).contains("you: NO identity"), "the readout says so: " + alice.debug(net));
+        keys[0].on = true; // the queue is over
+        net.advance(E2e.IDENTITY_RETRY_MS);
+        net.settle();
+        Check.equal(List.of(E2e.NO_CHAT_KEY, E2e.E2E_READY), alice.problems, "and told when it works");
+        Check.bytes(OPUS, bob.hear(alice.say(false)), "bob hears alice");
+        Check.bytes(OPUS, alice.hear(bob.say(false)), "alice hears bob");
+    }
+
+    public static void testNoChatReportsIsNamed() {
+        Net net = new Net();
+        String hint = "No Chat Reports is installed and keeps the game from having a chat key";
+        Node alice = add(net, "alice", id -> new LateKeys(id, hint), 0);
+        Check.equal(List.of(E2e.NO_CHAT_KEY + ". " + hint), alice.problems, "the warning names the mod");
+        Check.isTrue(alice.debug(net).contains("why: " + hint), "so does the readout: " + alice.debug(net));
+    }
+
+    public static void testTheNoChatKeyWarningComesBack() {
+        Net net = new Net();
+        Node alice = add(net, "alice", id -> new LateKeys(id, null), 0);
+        for (int i = 0; i < 20; i++) {
+            net.advance(E2e.PROBLEM_REPEAT_MS / 10);
+            net.tick();
+        }
+        Check.isTrue(alice.problems.size() >= 2 && alice.problems.size() <= 3, "repeated every few minutes, not spammed: "
+                + alice.problems.size());
+    }
+
+    public static void testTheReadoutNamesAClockThatsADayOff() {
+        Net net = new Net();
+        Node alice = add(net, "alice", FakeMojang.REAL::keys, -TimeUnit.HOURS.toMillis(30));
+        Node bob = net.add("bob");
+        near(alice, bob, 48);
+        net.settle();
+        String debug = bob.debug(net);
+        Check.isTrue(debug.contains("alice: in voice range, identity REJECTED") && debug.contains("clocks is probably wrong"),
+                "bob's readout blames a clock: " + debug);
+        Check.isTrue(bob.hear(alice.say(false)) == null, "and alice isn't heard");
+    }
+
+    public static void testTheReadoutCatchesAGameThatCantCheckMojang() {
+        Net net = new Net();
+        Node alice = add(net, "alice", id -> new ProfileKeys() {
+            final ProfileKeys real = FakeMojang.REAL.keys(id);
+
+            @Override
+            public Own own() throws Exception {
+                return real.own();
+            }
+
+            @Override
+            public boolean verify(UUID player, long expiresAtMillis, byte[] publicKey, byte[] mojangSignature) {
+                return false;
+            }
+        }, 0);
+        Node bob = net.add("bob");
+        near(alice, bob, 48);
+        net.settle();
+        String debug = alice.debug(net);
+        Check.isTrue(debug.contains("Mojang check of your own chat key: FAILED"), "the self-check fails: " + debug);
+        Check.isTrue(debug.contains("bob: in voice range, identity REJECTED") && debug.contains("isn't signed by Mojang"),
+                "and bob's identity is turned down: " + debug);
+    }
+
+    public static void testTheReadoutOfAWorkingPair() {
+        Net net = new Net();
+        Node alice = net.add("alice");
+        Node bob = net.add("bob");
+        near(alice, bob, 48);
+        net.settle();
+        Check.bytes(OPUS, bob.hear(alice.say(false)), "bob hears alice");
+        String debug = bob.debug(net);
+        Check.isTrue(debug.contains("you: identity ok") && debug.contains("Mojang check of your own chat key: passed")
+                && debug.contains("alice: in voice range, identity ok") && debug.contains("their voice key: held, yours: sent")
+                && debug.contains("heard 1"), "all good: " + debug);
     }
 
     public static void testNoChatKeyIsReported() {

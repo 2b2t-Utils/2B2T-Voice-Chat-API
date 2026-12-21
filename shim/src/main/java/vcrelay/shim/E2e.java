@@ -21,15 +21,19 @@ import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 // End-to-end voice. Each frame is sealed with the speaker's own key before it leaves the game, so the relay only
@@ -65,7 +69,11 @@ public final class E2e {
     static final int MAX_PEERS = 2048;
     static final int MAX_OUTBOX = 4096;
     static final String NO_CHAT_KEY = "end-to-end voice needs your account's Mojang chat key and the game has none "
-            + "right now, so nobody can hear you";
+            + "right now, so nobody can hear you; it keeps trying";
+    static final String E2E_READY = "end-to-end voice is on";
+    static final long PROBLEM_REPEAT_MS = TimeUnit.MINUTES.toMillis(5);
+    static final long CLOCK_SLACK_MS = TimeUnit.MINUTES.toMillis(5);
+    static final int MAX_DIAGS = 256;
 
     private static final byte[] X25519_X509 = {0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00};
     private static final byte[] SALT = ascii("vcrelay-e2e-v1");
@@ -114,6 +122,22 @@ public final class E2e {
             this.uuid = uuid;
             this.touchedAt = now;
         }
+    }
+
+    // what the debug readout knows about one player; none of it changes how voice behaves
+    private static final class Diag {
+        int identsAccepted;
+        int identsRejected;
+        String rejection;
+        long rejectedAt;
+        long keysReceived;
+        long keysUnusable;
+        long needKeysReceived;
+        long opened;
+        long noKey;
+        long badFrames;
+        long replayed;
+        long lastOpenedAt;
     }
 
     private static final class Slot {
@@ -177,6 +201,18 @@ public final class E2e {
     private Identity identity;
     private long identityRetryAt = Long.MIN_VALUE / 2;
     private boolean problemReported;
+    private long problemReportedAt;
+    private String ownProblem;
+    private Boolean ownKeyPassesMojangCheck;
+    private long ownKeyExpiresAt;
+    private long sealedFrames;
+    private long identsOverBudget;
+    private final Map<UUID, Diag> diags = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, Diag> eldest) {
+            return size() > MAX_DIAGS;
+        }
+    };
 
     public E2e(ProfileKeys profileKeys, LongSupplier clock, Runnable wake, Consumer<String> problem) {
         this.profileKeys = profileKeys;
@@ -289,7 +325,11 @@ public final class E2e {
         }
         boolean ident = blob[0] == TYPE_IDENT;
         synchronized (this) {
-            if (self == null || from.equals(self) || (ident && !verifyLimit.tryAcquire())) {
+            if (self == null || from.equals(self)) {
+                return;
+            }
+            if (ident && !verifyLimit.tryAcquire()) {
+                identsOverBudget++;
                 return;
             }
             long now = clock.getAsLong();
@@ -303,6 +343,11 @@ public final class E2e {
                 }
             } catch (GeneralSecurityException | RuntimeException e) {
                 // hostile or garbled: dropped
+                if (ident) {
+                    reject(from, now, "their identity couldn't be read (" + describe(e) + ")");
+                } else if (blob[0] == TYPE_KEY) {
+                    diag(from).keysUnusable++;
+                }
             }
         }
     }
@@ -332,6 +377,7 @@ public final class E2e {
         try {
             byte[] sealed = gcm(Cipher.ENCRYPT_MODE, slot.spec, nonce, audioAad(self, sequence, slot.id, slot.epoch),
                     plain, 0, plain.length);
+            sealedFrames++;
             return new Buf(HEADER_BYTES + sealed.length).writeByte(FRAME_MAGIC).writeByte(slot.id).writeInt(slot.epoch)
                     .writeBytes(nonce).writeBytes(sealed).toByteArray();
         } catch (GeneralSecurityException e) {
@@ -341,18 +387,25 @@ public final class E2e {
 
     // the listener's side: sealed bytes in, opus out (null = drop it)
     public synchronized byte[] open(UUID sender, long sequence, boolean whisper, byte[] data) {
-        if (self == null || data.length < HEADER_BYTES + TAG_BYTES + 2 || data[0] != FRAME_MAGIC) {
+        if (self == null) {
+            return null;
+        }
+        if (data.length < HEADER_BYTES + TAG_BYTES + 2 || data[0] != FRAME_MAGIC) {
+            diag(sender).badFrames++;
             return null;
         }
         int slot = data[1];
         if ((slot != VOICE && slot != WHISPER) || (slot == WHISPER) != whisper) {
+            diag(sender).badFrames++;
             return null;
         }
         int epoch = ((data[2] & 0xFF) << 24) | ((data[3] & 0xFF) << 16) | ((data[4] & 0xFF) << 8) | (data[5] & 0xFF);
         long now = clock.getAsLong();
         Peer peer = peers.get(sender);
         Received key = peer == null ? null : peer.received.get(receivedId(slot, epoch));
+        Diag diag = diag(sender);
         if (key == null) {
+            diag.noKey++;
             askForKey(sender, peer, now);
             return null;
         }
@@ -361,16 +414,21 @@ public final class E2e {
             plain = gcm(Cipher.DECRYPT_MODE, key.key, Arrays.copyOfRange(data, 6, HEADER_BYTES),
                     audioAad(sender, sequence, slot, epoch), data, HEADER_BYTES, data.length - HEADER_BYTES);
         } catch (GeneralSecurityException e) {
+            diag.badFrames++;
             return null;
         }
         if (!key.window.accept(sequence)) {
+            diag.replayed++;
             return null;
         }
         int length = ((plain[0] & 0xFF) << 8) | (plain[1] & 0xFF);
         if (length > plain.length - 2) {
+            diag.badFrames++;
             return null;
         }
         peer.touchedAt = now;
+        diag.opened++;
+        diag.lastOpenedAt = now;
         return Arrays.copyOfRange(plain, 2, 2 + length);
     }
 
@@ -408,13 +466,26 @@ public final class E2e {
         byte[] mojangKey = buf.readByteArray(MAX_KEY_FIELD);
         byte[] mojangSignature = buf.readByteArray(MAX_KEY_FIELD);
         byte[] signature = buf.readByteArray(MAX_KEY_FIELD);
-        if (buf.isReadable() || !player.equals(from) || expiresAt <= now || expiresAt > mojangExpiresAt) {
+        if (buf.isReadable() || !player.equals(from)) {
+            reject(from, now, buf.isReadable() ? "their identity has extra bytes" : "their identity names another player");
+            return;
+        }
+        if (expiresAt <= now) {
+            reject(from, now, "their identity ran out " + span(now - expiresAt) + " ago by this PC's clock: one of your "
+                    + "two clocks is probably wrong");
+            return;
+        }
+        if (expiresAt > mojangExpiresAt) {
+            reject(from, now, "their identity outlives their chat key");
             return;
         }
         if (known != null && known.identBlob != null && expiresAt < known.identExpiresAt) {
+            reject(from, now, "an older identity than the one already held (a replay)");
             return; // an older identity replayed by the relay
         }
         if (!profileKeys.verify(player, mojangExpiresAt, mojangKey, mojangSignature)) {
+            reject(from, now, "their chat key isn't signed by Mojang, or this game can't check Mojang's signatures (see "
+                    + "the check of your own key)");
             return;
         }
         PublicKey rsa = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(mojangKey));
@@ -422,13 +493,16 @@ public final class E2e {
         verifier.initVerify(rsa);
         verifier.update(ProfileKeys.identityStatement(player, publicRaw, expiresAt));
         if (!verifier.verify(signature)) {
+            reject(from, now, "their identity's signature doesn't match their chat key");
             return;
         }
         PublicKey publicKey = x25519(publicRaw);
         Peer peer = peer(from, now);
         if (peer == null) {
+            reject(from, now, "too many players to keep track of");
             return;
         }
+        diag(from).identsAccepted++;
         peer.identBlob = blob;
         peer.publicKey = publicKey;
         peer.publicRaw = publicRaw;
@@ -446,10 +520,12 @@ public final class E2e {
     private void onKey(UUID from, byte[] blob, long now) throws GeneralSecurityException {
         Peer peer = peers.get(from);
         if (peer == null || peer.identBlob == null || peer.identExpiresAt <= now) {
+            diag(from).keysUnusable++;
             return;
         }
         SecretKeySpec pair = pairKey(peer);
         if (pair == null) {
+            diag(from).keysUnusable++;
             return;
         }
         Buf buf = Buf.wrap(blob);
@@ -472,6 +548,7 @@ public final class E2e {
         }
         peer.received.put(id, new Received(new SecretKeySpec(key, "AES")));
         peer.touchedAt = now;
+        diag(from).keysReceived++;
         List<Integer> epochs = new ArrayList<>();
         for (long held : peer.received.keySet()) {
             if ((int) (held >>> 32) == slot) {
@@ -488,6 +565,7 @@ public final class E2e {
     }
 
     private void onNeedKey(UUID from, long now) {
+        diag(from).needKeysReceived++;
         Peer peer = peers.get(from);
         if (peer == null || now - peer.answeredAt < ANSWER_GAP_MS) {
             return;
@@ -670,7 +748,11 @@ public final class E2e {
                 && now >= identityRetryAt;
     }
 
-    private record Prepared(UUID player, KeyPair pair, byte[] publicRaw, long expiresAt, byte[] blob) {
+    private record Prepared(UUID player, KeyPair pair, byte[] publicRaw, long expiresAt, byte[] blob, String problem,
+                            String hint, Boolean keyCheck, long keyExpiresAt) {
+        static Prepared failed(UUID player, String problem, String hint, Boolean keyCheck, long keyExpiresAt) {
+            return new Prepared(player, null, null, 0, null, problem, hint, keyCheck, keyExpiresAt);
+        }
     }
 
     // outside the lock: the game may have to ask Mojang for its chat key, and it's the game that signs
@@ -678,24 +760,55 @@ public final class E2e {
         synchronized (this) {
             identityRetryAt = clock.getAsLong() + IDENTITY_RETRY_MS;
         }
+        ProfileKeys.Own own;
         try {
-            ProfileKeys.Own own = profileKeys.own();
-            long now = clock.getAsLong();
-            if (own == null || own.signer() == null || own.expiresAtMillis() - now <= IDENTITY_RENEW_MS) {
-                return null;
-            }
+            own = profileKeys.own();
+        } catch (Exception e) {
+            return Prepared.failed(player, "the game couldn't get its chat key (" + describe(e) + ")", hint(), null, 0);
+        }
+        if (own == null || own.signer() == null) {
+            return Prepared.failed(player, "the game has no chat key for this account: chat is off in its Microsoft "
+                    + "settings, the game couldn't reach Mojang, or a mod blocks chat keys", hint(), null, 0);
+        }
+        Boolean check;
+        try {
+            check = profileKeys.verify(player, own.expiresAtMillis(), own.publicKey(), own.mojangSignature());
+        } catch (RuntimeException e) {
+            check = false;
+        }
+        long now = clock.getAsLong();
+        long keyExpiresAt = own.expiresAtMillis();
+        if (keyExpiresAt - now <= IDENTITY_RENEW_MS) {
+            String when = keyExpiresAt <= now ? "ran out " + span(now - keyExpiresAt) + " ago" : "runs out in "
+                    + span(keyExpiresAt - now);
+            return Prepared.failed(player, "the chat key " + when + " by this PC's clock, so the clock is probably wrong",
+                    null, check, keyExpiresAt);
+        }
+        try {
             KeyPair pair = KeyPairGenerator.getInstance("X25519").generateKeyPair();
             byte[] publicRaw = rawX25519(pair.getPublic());
-            long expiresAt = Math.min(now + IDENTITY_LIFETIME_MS, own.expiresAtMillis());
+            long expiresAt = Math.min(now + IDENTITY_LIFETIME_MS, keyExpiresAt);
             byte[] signature = own.signer().signIdentity(player, publicRaw, expiresAt);
             if (signature == null) {
-                return null;
+                return Prepared.failed(player, "the game signed nothing with its chat key", null, check, keyExpiresAt);
             }
             byte[] blob = new Buf().writeByte(TYPE_IDENT).writeByte(VERSION).writeUuid(player).writeBytes(publicRaw)
-                    .writeLong(expiresAt).writeLong(own.expiresAtMillis()).writeByteArray(own.publicKey())
+                    .writeLong(expiresAt).writeLong(keyExpiresAt).writeByteArray(own.publicKey())
                     .writeByteArray(own.mojangSignature()).writeByteArray(signature).toByteArray();
-            return blob.length <= ControlPayload.E2E_MAX_BLOB ? new Prepared(player, pair, publicRaw, expiresAt, blob) : null;
+            if (blob.length > ControlPayload.E2E_MAX_BLOB) {
+                return Prepared.failed(player, "the chat key is too large to send", null, check, keyExpiresAt);
+            }
+            return new Prepared(player, pair, publicRaw, expiresAt, blob, null, null, check, keyExpiresAt);
         } catch (Exception e) {
+            return Prepared.failed(player, "the game couldn't sign with its chat key (" + describe(e) + ")", null, check,
+                    keyExpiresAt);
+        }
+    }
+
+    private String hint() {
+        try {
+            return profileKeys.missingKeyHint();
+        } catch (RuntimeException e) {
             return null;
         }
     }
@@ -704,14 +817,30 @@ public final class E2e {
         if (self == null || prepared != null && !prepared.player().equals(self)) {
             return;
         }
-        if (prepared == null) {
-            if (identity == null && identityRetryAt > now && !problemReported) {
+        if (prepared != null) {
+            ownKeyPassesMojangCheck = prepared.keyCheck();
+            if (prepared.keyExpiresAt() != 0) {
+                ownKeyExpiresAt = prepared.keyExpiresAt();
+            }
+        }
+        if (prepared == null || prepared.blob() == null) {
+            if (prepared != null) {
+                ownProblem = prepared.hint() == null ? prepared.problem() : prepared.hint();
+            }
+            if (identity == null && identityRetryAt > now
+                    && (!problemReported || now - problemReportedAt >= PROBLEM_REPEAT_MS)) {
                 problemReported = true;
-                problem.accept(NO_CHAT_KEY);
+                problemReportedAt = now;
+                String hint = prepared == null ? null : prepared.hint();
+                problem.accept(hint == null ? NO_CHAT_KEY : NO_CHAT_KEY + ". " + hint);
             }
             return;
         }
         identity = new Identity(prepared.pair(), prepared.publicRaw(), prepared.blob(), prepared.expiresAt());
+        ownProblem = null;
+        if (problemReported) {
+            problem.accept(E2E_READY);
+        }
         problemReported = false;
         for (Peer peer : peers.values()) {
             peer.pairKey = null;
@@ -746,6 +875,143 @@ public final class E2e {
         }
         peer.pairKey = new SecretKeySpec(hkdf(shared, info.toByteArray()), "AES");
         return peer.pairKey;
+    }
+
+    private Diag diag(UUID player) {
+        return diags.computeIfAbsent(player, ignored -> new Diag());
+    }
+
+    private void reject(UUID from, long now, String why) {
+        Diag diag = diag(from);
+        diag.identsRejected++;
+        diag.rejection = why;
+        diag.rejectedAt = now;
+    }
+
+    // the debug readout: why you can or can't be heard, then why each player can or can't be heard
+    public synchronized List<String> debugLines(Function<UUID, String> names) {
+        long now = clock.getAsLong();
+        List<String> lines = new ArrayList<>();
+        if (self == null) {
+            lines.add("end-to-end: not logged in to the voice relay yet");
+            return lines;
+        }
+        if (identity != null) {
+            lines.add("you: identity ok for " + span(identity.expiresAt() - now)
+                    + (ownKeyExpiresAt != 0 ? ", chat key valid for " + span(ownKeyExpiresAt - now) : ""));
+            if (ownProblem != null) {
+                lines.add("  last renewal failed: " + ownProblem);
+            }
+        } else {
+            lines.add("you: NO identity, so nobody can get your voice key and nobody hears you");
+            lines.add("  why: " + (ownProblem != null ? ownProblem : "not tried yet"));
+            lines.add("  next try " + (identityRetryAt > now ? "in " + span(identityRetryAt - now) : "now"));
+        }
+        lines.add("Mojang check of your own chat key: " + (ownKeyPassesMojangCheck == null ? "not run (no key)"
+                : ownKeyPassesMojangCheck ? "passed" : "FAILED: this game can't check Mojang's signatures, so it ignores "
+                + "every player's identity; restart it and check its internet access"));
+        Slot voice = slots[VOICE];
+        int holders = 0;
+        for (Peer peer : peers.values()) {
+            if (holds(peer, voice)) {
+                holders++;
+            }
+        }
+        lines.add("you sent " + sealedFrames + " voice frames; your voice key is " + span(now - voice.createdAt)
+                + " old and " + holders + (holders == 1 ? " player holds it" : " players hold it"));
+        if (identsOverBudget > 0) {
+            lines.add(identsOverBudget + " identities skipped over the rate limit");
+        }
+        Set<UUID> others = new LinkedHashSet<>(peers.keySet());
+        others.addAll(diags.keySet());
+        others.remove(self);
+        if (others.isEmpty()) {
+            lines.add("no other players yet: voice only flows between players whose games see each other");
+            return lines;
+        }
+        List<UUID> sorted = new ArrayList<>(others);
+        sorted.sort(Comparator.comparing((UUID id) -> nameOf(names, id), String.CASE_INSENSITIVE_ORDER));
+        for (UUID id : sorted) {
+            Peer peer = peers.get(id);
+            Diag diag = diags.get(id);
+            String range = peer == null ? "not near" : peer.inWhisper ? "in whisper range" : peer.inVoice
+                    ? "in voice range" : "out of range";
+            String ident;
+            if (peer != null && peer.identBlob != null) {
+                long left = peer.identExpiresAt - now;
+                ident = "identity ok (" + span(left) + " left)";
+                if (left > IDENTITY_LIFETIME_MS + CLOCK_SLACK_MS) {
+                    ident += ", but their clock looks about " + span(left - IDENTITY_LIFETIME_MS) + " ahead of yours";
+                }
+            } else if (diag != null && diag.rejection != null) {
+                ident = "identity REJECTED (" + diag.identsRejected + "x, last " + span(now - diag.rejectedAt) + " ago): "
+                        + diag.rejection;
+            } else {
+                ident = "no identity from them yet" + (peer != null && peer.identSent ? " (yours was sent)" : "");
+            }
+            lines.add(nameOf(names, id) + ": " + range + ", " + ident);
+            boolean theirs = false;
+            if (peer != null) {
+                for (long held : peer.received.keySet()) {
+                    theirs |= (int) (held >>> 32) == VOICE;
+                }
+            }
+            StringBuilder detail = new StringBuilder("  their voice key: ").append(theirs ? "held" : "MISSING")
+                    .append(", yours: ").append(peer != null && holds(peer, voice) ? "sent" : "not sent");
+            if (diag != null) {
+                detail.append("; heard ").append(diag.opened);
+                if (diag.opened > 0) {
+                    detail.append(" (last ").append(span(now - diag.lastOpenedAt)).append(" ago)");
+                }
+                long dropped = diag.noKey + diag.badFrames + diag.replayed;
+                if (dropped > 0) {
+                    detail.append(", dropped ").append(dropped).append(" (no key ").append(diag.noKey).append(", bad ")
+                            .append(diag.badFrames).append(", replayed ").append(diag.replayed).append(')');
+                }
+                if (diag.keysUnusable > 0) {
+                    detail.append("; ").append(diag.keysUnusable).append(" unusable key messages");
+                }
+            }
+            lines.add(detail.toString());
+        }
+        return lines;
+    }
+
+    private static boolean holds(Peer peer, Slot slot) {
+        int sent = peer.sentEpoch[slot.id];
+        return sent == slot.epoch || (slot.nextKey != null && sent == slot.nextEpoch);
+    }
+
+    private static String nameOf(Function<UUID, String> names, UUID id) {
+        String name = null;
+        try {
+            name = names.apply(id);
+        } catch (RuntimeException ignored) {
+            // no name: the short id will do
+        }
+        return name != null && !name.isBlank() ? name : id.toString().substring(0, 8);
+    }
+
+    static String span(long millis) {
+        long s = Math.max(0, millis) / 1000;
+        if (s < 60) {
+            return s + "s";
+        }
+        long m = s / 60;
+        if (m < 60) {
+            return m + "m " + s % 60 + "s";
+        }
+        long h = m / 60;
+        return h < 48 ? h + "h " + m % 60 + "m" : h / 24 + "d " + h % 24 + "h";
+    }
+
+    private static String describe(Exception e) {
+        String message = e.getMessage();
+        String type = e.getClass().getSimpleName();
+        if (message == null || message.isBlank()) {
+            return type;
+        }
+        return type + ": " + (message.length() > 80 ? message.substring(0, 80) : message);
     }
 
     private static byte[] keyAad(int slot, int epoch, UUID from, UUID to) {

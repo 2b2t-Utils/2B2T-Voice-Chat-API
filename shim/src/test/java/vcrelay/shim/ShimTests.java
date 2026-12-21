@@ -91,6 +91,16 @@ public final class ShimTests {
         }
     }
 
+    public static void testClockOffsetFromTheRelaysDateHeader() {
+        String date = "Sat, 19 Dec 2026 14:00:00 GMT";
+        long relay = java.time.ZonedDateTime.parse(date, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+                .toInstant().toEpochMilli();
+        Check.equal(0L, RelayLink.offsetFrom(date, relay + 400, relay + 600), "in step with the relay");
+        Check.equal(2000L, RelayLink.offsetFrom(date, relay + 2400, relay + 2600), "2 s ahead");
+        Check.equal(-TimeUnit.HOURS.toMillis(30), RelayLink.offsetFrom(date, relay + 500 - TimeUnit.HOURS.toMillis(30),
+                relay + 500 - TimeUnit.HOURS.toMillis(30)), "a day and a bit behind");
+    }
+
     public static void testVoiceIsEndToEndThroughARealRelay() throws Exception {
         try (RelayServer relay = startRelay()) {
             URI uri = controlUri(relay.controlPort(), relay);
