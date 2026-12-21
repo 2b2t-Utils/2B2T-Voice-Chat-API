@@ -133,6 +133,12 @@ public final class ShimTests {
                 eavesdropped = eavesdropped != null ? eavesdropped : c.e2e().open(aliceId, seq, false, sealed);
             }
             Check.bytes(opus, heard, "bob opens what alice sealed, with keys that only passed through the relay sealed");
+            List<String> readout = new CopyOnWriteArrayList<>();
+            b.debug(id -> id.equals(aliceId) ? "alice" : null, (text, problem) -> readout.add(text));
+            Check.isTrue(readout.size() > 3 && readout.get(0).equals("voice debug:") && readout.get(1).endsWith(": AUTHED")
+                    && readout.get(2).startsWith("you: identity ok")
+                    && readout.stream().anyMatch(line -> line.startsWith("alice: in whisper range, identity ok")),
+                    "bob's debug readout: " + readout);
             Check.isTrue(eavesdropped == null, "carol, outside alice's range, never could");
             for (RelayLink link : List.of(a, b, c)) {
                 link.close();

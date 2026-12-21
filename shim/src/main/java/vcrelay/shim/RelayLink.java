@@ -34,6 +34,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -168,6 +169,30 @@ public final class RelayLink implements AutoCloseable {
         lines.add("relay " + relayHost + ": " + state);
         lines.addAll(e2e.debugLines(names));
         return lines;
+    }
+
+    // a debug command's whole readout: these lines now, then the clock check once the relay answers (from another
+    // thread). `out` gets each line and whether it points at a problem.
+    public void debug(Function<UUID, String> names, BiConsumer<String, Boolean> out) {
+        out.accept("voice debug:", false);
+        for (String line : debugLines(names)) {
+            out.accept(line, line.contains("NO identity") || line.contains("REJECTED") || line.contains("FAILED")
+                    || line.contains("MISSING"));
+        }
+        clockOffsetMillis().whenComplete((offset, error) -> {
+            if (error != null) {
+                out.accept("clock check: couldn't reach the relay", true);
+                return;
+            }
+            long off = Math.abs(offset);
+            if (off < 2000) {
+                out.accept("clock: in step with the relay", false);
+                return;
+            }
+            boolean bad = off > TimeUnit.HOURS.toMillis(1);
+            out.accept("clock: this PC is " + E2e.span(off) + (offset > 0 ? " ahead of" : " behind") + " the relay"
+                    + (bad ? ": fix it, a clock that far off can stop end-to-end voice" : ""), bad);
+        });
     }
 
     // how far this PC's clock is from the relay's, from the Date header of its /healthz: positive = this PC is ahead
